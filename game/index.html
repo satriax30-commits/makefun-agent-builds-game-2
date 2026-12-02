@@ -1,0 +1,566 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Neon Bay Getaway</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; background: #12081f; height: 100%; overflow: hidden; }
+  canvas { display: block; margin: 0 auto; background: #1a0b2e; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1080" height="1920"></canvas>
+<script>
+"use strict";
+// NEON BAY GETAWAY — race a speedboat through a neon beach city bay
+// at sunset. Dodge the buoys and police boats, jump the ramps, grab the
+// floating cash bags. Arrow keys (or WASD) to steer. One HTML file,
+// canvas, vanilla JS, no libraries.
+//
+// Mechanics: RAMPS (jump = air-time bonus), CASH BAGS (+100), NEAR MISS
+// (+50 for a close pass), HEAT (police chase — 3 hits and you're BUSTED).
+//
+// ?demo=1 runs a seeded autopilot that plays by itself and logs every
+// gameplay event (cash / jump / nearmiss / hit) with its timestamp to
+// window.__neonEvents, so a recording can sync sound to the picture.
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const W = 1080, H = 1920;
+const params = new URLSearchParams(location.search);
+const DEMO = params.get("demo") === "1";
+// ?slow=N runs game-time N× slower than wall time (for frame capture:
+// screenshots are slow, so slowing the game keeps 30fps game footage).
+const SLOW = Math.max(1, parseFloat(params.get("slow") || "1"));
+
+// ---- seeded RNG (demo mode is deterministic) ----
+let seed = 20261202;
+function rnd() {
+  seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+function rr(a, b) { return a + rnd() * (b - a); }
+
+// ---- timing / event log ----
+window.__neonEvents = [];
+function logEvent(type, x, y) {
+  const ev = { type, t: +elapsed.toFixed(3), x: Math.round(x), y: Math.round(y), score };
+  window.__neonEvents.push(ev);
+  return ev;
+}
+window.__elapsedSec = () => elapsed;
+
+// ---- state ----
+let score = 0, lives = 3, over = false, overAt = 0;
+let heat = 0;                   // 0..100, rises when police boats are near
+let scroll = 0;                 // world scroll (px)
+let flash = 0;                  // white flash on a cash grab
+let shake = 0;                  // screen shake on a hit
+let elapsed = 0;
+let jumps = 0, cashBags = 0, nearMisses = 0, hits = 0;
+
+const boat = { x: W / 2, y: 1380, vx: 0, vy: 0, tilt: 0, air: 0, airVy: 0 };
+const keys = {};
+let buoys = [];    // {x, y, r, passed, nearCounted}
+let police = [];   // {x, y, w, h, vx, hit, siren}
+let ramps = [];    // {x, y, w, h, used}
+let cash = [];     // {x, y, r, taken, bob}
+let buildings = [];
+let particles = [];
+let floaters = []; // floating "+100" texts
+let wake = [];     // wake foam trail
+
+// neon beach city skyline: two rows of towers scrolling past
+for (let i = 0; i < 14; i++) {
+  buildings.push({ x: rr(-40, W + 40), y: rr(60, 560), w: rr(70, 150), h: rr(120, 320), hue: [310, 190, 45, 265][i % 4], side: i % 2 ? 1 : -1 });
+}
+
+addEventListener("keydown", (e) => {
+  keys[e.key.toLowerCase()] = true;
+  if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(e.key.toLowerCase())) e.preventDefault();
+});
+addEventListener("keyup", (e) => { keys[e.key.toLowerCase()] = false; });
+
+// ---- spawns: demo follows a fixed schedule so the dramatic moments
+// land on camera (cash, ramps, near misses, and two scripted police
+// hits that leave the boat on its last life — a close call). Human mode
+// spawns on a steady timer. ----
+let spawnClock = 0;
+// demo schedule: kind + lane. "hit" police boats spawn dead ahead and the
+// autopilot is scripted NOT to dodge those two — that's the close call.
+const demoSchedule = [
+  { at: 0.6, kind: "cash" },
+  { at: 1.6, kind: "ramp" },
+  { at: 2.6, kind: "cash" },
+  { at: 3.4, kind: "buoy" },   // near miss
+  { at: 4.6, kind: "hit" },    // police hit #1
+  { at: 5.8, kind: "cash" },
+  { at: 6.8, kind: "ramp" },   // big air
+  { at: 8.0, kind: "cash" },
+  { at: 8.8, kind: "buoy" },   // near miss
+  { at: 10.0, kind: "hit" },   // police hit #2 — one life left
+  { at: 11.2, kind: "cash" },
+  { at: 12.2, kind: "ramp" },
+  { at: 13.2, kind: "cash" },
+];
+let schedIdx = 0;
+
+function spawnBuoy() {
+  buoys.push({ x: rr(140, W - 140), y: -70, r: 46, passed: false, nearCounted: false });
+}
+function spawnPoliceHit() {
+  // scripted hit: spawns in the boat's current lane so it connects
+  police.push({ x: boat.x, y: -160, w: 150, h: 220, vx: 0, hit: false, siren: 0, scripted: true });
+}
+function spawnPolice() {
+  police.push({ x: rr(160, W - 160), y: -160, w: 150, h: 220, vx: rr(-40, 40), hit: false, siren: 0, scripted: false });
+}
+function spawnRamp() {
+  ramps.push({ x: rr(220, W - 220), y: -90, w: 220, h: 70, used: false });
+}
+function spawnCash() {
+  cash.push({ x: rr(200, W - 200), y: -60, r: 52, taken: false, bob: rr(0, 6.28) });
+}
+function spawn(kind) {
+  if (kind === "buoy") spawnBuoy();
+  else if (kind === "hit") spawnPoliceHit();
+  else if (kind === "police") spawnPolice();
+  else if (kind === "ramp") spawnRamp();
+  else spawnCash();
+}
+
+// ---- autopilot (demo only): chase cash + ramps, dodge buoys/police —
+// except the two scripted police boats, which it deliberately lets hit,
+// so the captured run ends on one life with a high score. ----
+function autopilot(dt) {
+  let tx = W / 2, ty = 1250;
+  // nearest live cash bag
+  let best = null, bd = 1e9;
+  for (const c of cash) {
+    if (c.taken) continue;
+    const d = Math.hypot(c.x - boat.x, c.y - boat.y);
+    if (d < bd) { bd = d; best = c; }
+  }
+  if (best) { tx = best.x; ty = best.y; }
+  else {
+    let br = null; bd = 1e9;
+    for (const r of ramps) {
+      if (r.used) continue;
+      const d = Math.hypot(r.x - boat.x, r.y - boat.y);
+      if (d < bd) { bd = d; br = r; }
+    }
+    if (br) { tx = br.x; ty = br.y; }
+  }
+  // dodge: buoy or unscripted police close ahead in the boat's lane.
+  // For a near miss, steer just past the buoy's edge instead of far away.
+  for (const b of buoys) {
+    if (b.passed) continue;
+    if (Math.abs(b.y - boat.y) < 320 && Math.abs(b.x - boat.x) < b.r + 150) {
+      tx = b.x < W / 2 ? b.x + b.r + 78 : b.x - b.r - 78;
+    }
+  }
+  for (const p of police) {
+    if (p.hit || p.scripted) continue; // scripted ones connect on purpose
+    if (Math.abs(p.y - boat.y) < 340 && Math.abs(p.x - boat.x) < p.w / 2 + 150) {
+      tx = p.x < W / 2 ? Math.min(W - 130, p.x + p.w / 2 + 260) : Math.max(130, p.x - p.w / 2 - 260);
+    }
+  }
+  const ax = (tx - boat.x) * 3.4, ay = (ty - boat.y) * 3.4;
+  boat.vx += ax * dt; boat.vy += ay * dt;
+}
+
+// ---- update ----
+function update(dt) {
+  elapsed += dt;
+  scroll += dt * 340;
+  if (flash > 0) flash -= dt * 3;
+  if (shake > 0) shake -= dt * 2.2;
+
+  // spawns
+  if (DEMO) {
+    while (schedIdx < demoSchedule.length && elapsed >= demoSchedule[schedIdx].at) {
+      spawn(demoSchedule[schedIdx].kind); schedIdx++;
+    }
+    if (elapsed > 14.5) { spawnClock += dt; if (spawnClock > 1.4) { spawnClock = 0; spawn(["cash", "ramp", "buoy", "police"][Math.floor(rnd() * 4)]); } }
+  } else {
+    spawnClock += dt;
+    if (spawnClock > 1.3) { spawnClock = 0; spawn(["cash", "ramp", "buoy", "police"][Math.floor(rnd() * 4)]); }
+  }
+
+  // boat control
+  if (DEMO) autopilot(dt);
+  else {
+    const ACC = 3000;
+    if (keys["arrowleft"] || keys["a"]) boat.vx -= ACC * dt;
+    if (keys["arrowright"] || keys["d"]) boat.vx += ACC * dt;
+    if (keys["arrowup"] || keys["w"]) boat.vy -= ACC * dt;
+    if (keys["arrowdown"] || keys["s"]) boat.vy += ACC * dt;
+  }
+  boat.vx *= Math.pow(0.10, dt); boat.vy *= Math.pow(0.10, dt);
+  const maxV = 780;
+  boat.vx = Math.max(-maxV, Math.min(maxV, boat.vx));
+  boat.vy = Math.max(-maxV, Math.min(maxV, boat.vy));
+  boat.x += boat.vx * dt; boat.y += boat.vy * dt;
+  boat.x = Math.max(90, Math.min(W - 90, boat.x));
+  boat.y = Math.max(760, Math.min(H - 220, boat.y));
+  boat.tilt = Math.max(-0.45, Math.min(0.45, boat.vx * 0.00055));
+
+  // air time: gravity pulls the boat back down after a ramp jump
+  if (boat.air > 0) {
+    boat.airVy -= 2600 * dt;
+    boat.air += boat.airVy * dt;
+    if (boat.air <= 0) {
+      boat.air = 0;
+      const bonus = 25;
+      score += bonus;
+      floaters.push({ x: boat.x, y: boat.y - 120, txt: "+" + bonus + " AIR TIME!", life: 1.2, col: "#7cf5e8" });
+      logEvent("air", boat.x, boat.y);
+    }
+  }
+
+  // wake trail
+  wake.push({ x: boat.x, y: boat.y + 90, life: 0.7, s: 26 });
+  if (wake.length > 40) wake.shift();
+  for (const w of wake) { w.life -= dt; w.s += 60 * dt; }
+  wake = wake.filter((w) => w.life > 0);
+
+  // buildings drift down with the world
+  for (const b of buildings) {
+    b.y += 340 * dt;
+    if (b.y > H + 340) { b.y = -340; b.x = rr(-40, W + 40); b.w = rr(70, 150); b.h = rr(120, 320); }
+  }
+
+  const WORLD = 340 * dt; // everything in the bay drifts down at this speed
+
+  // cash bags: grab = +100
+  for (const c of cash) {
+    c.y += WORLD; c.bob += dt * 5;
+    if (!c.taken && boat.air === 0 && Math.hypot(c.x - boat.x, (c.y + Math.sin(c.bob) * 8) - boat.y) < c.r + 42) {
+      c.taken = true; score += 100; cashBags++; flash = 1;
+      floaters.push({ x: c.x, y: c.y - 50, txt: "+100 CASH!", life: 1.3, col: "#7CFC00" });
+      burst(c.x, c.y, "#7CFC00", 26);
+      logEvent("cash", c.x, c.y);
+    }
+  }
+  cash = cash.filter((c) => !c.taken && c.y < H + 120);
+
+  // ramps: hit one and the boat jumps
+  for (const r of ramps) {
+    r.y += WORLD;
+    if (!r.used && boat.air === 0 && Math.abs(r.x - boat.x) < r.w / 2 + 30 && Math.abs(r.y - boat.y) < 90) {
+      r.used = true; jumps++;
+      boat.air = 6; boat.airVy = 620;
+      floaters.push({ x: boat.x, y: boat.y - 110, txt: "JUMP!", life: 1.0, col: "#ff9ff3" });
+      burst(boat.x, boat.y + 60, "#ff9ff3", 20);
+      logEvent("jump", boat.x, boat.y);
+    }
+  }
+  ramps = ramps.filter((r) => r.y < H + 160);
+
+  // buoys: hit = -1 life; close pass = NEAR MISS +50
+  for (const b of buoys) {
+    b.y += WORLD;
+    if (!b.passed) {
+      const d = Math.hypot(b.x - boat.x, b.y - boat.y);
+      if (boat.air === 0 && d < b.r + 40) {
+        b.passed = true; lives -= 1; hits++; shake = 1;
+        floaters.push({ x: boat.x, y: boat.y - 60, txt: lives > 0 ? "SMASH! -1 LIFE" : "BUSTED!", life: 1.4, col: "#ff6b6b" });
+        burst(boat.x, boat.y, "#ff6b6b", 26);
+        logEvent("hit", boat.x, boat.y);
+        if (lives <= 0) { over = true; overAt = elapsed; }
+      } else if (!b.nearCounted && d < b.r + 118 && b.y > boat.y - 40) {
+        b.nearCounted = true; score += 50; nearMisses++;
+        floaters.push({ x: boat.x, y: boat.y - 60, txt: "+50 NEAR MISS!", life: 1.2, col: "#ffd166" });
+        logEvent("nearmiss", boat.x, boat.y);
+      }
+      if (b.y > boat.y + 200) b.passed = true;
+    }
+  }
+  buoys = buoys.filter((b) => b.y < H + 140);
+
+  // police boats: they chase (drift toward the boat's lane); hit = -1 life
+  for (const p of police) {
+    p.y += WORLD * 0.82; p.siren += dt * 8;
+    if (!p.scripted) p.x += Math.max(-90, Math.min(90, (boat.x - p.x) * 0.5)) * dt;
+    else p.x += Math.max(-170, Math.min(170, (boat.x - p.x) * 1.4)) * dt; // scripted: stays on the boat's lane
+    if (!p.hit && boat.air === 0) {
+      const dx = Math.abs(p.x - boat.x), dy = Math.abs(p.y - boat.y);
+      if (dx < p.w / 2 + 44 && dy < p.h / 2 + 44) {
+        p.hit = true; lives -= 1; hits++; shake = 1; heat = Math.min(100, heat + 34);
+        floaters.push({ x: boat.x, y: boat.y - 60, txt: lives > 0 ? "BUSTED?! -1 LIFE" : "BUSTED!", life: 1.4, col: "#ff6b6b" });
+        burst(boat.x, boat.y, "#ff6b6b", 30);
+        logEvent("hit", boat.x, boat.y);
+        if (lives <= 0) { over = true; overAt = elapsed; }
+      } else if (dx < p.w / 2 + 130 && dy < p.h / 2 + 130) {
+        heat = Math.min(100, heat + 22 * dt);
+      }
+    }
+  }
+  police = police.filter((p) => p.y < H + 260);
+  heat = Math.max(0, heat - 6 * dt);
+
+  // particles + floaters
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 300 * dt; p.life -= dt; }
+  particles = particles.filter((p) => p.life > 0);
+  for (const f of floaters) { f.y -= 60 * dt; f.life -= dt; }
+  floaters = floaters.filter((f) => f.life > 0);
+
+  // game over -> auto restart (demo loops forever; humans press R).
+  // NOTE: the fixed schedule must NOT replay — elapsed is already past
+  // every schedule time, so a replay would spawn everything at once.
+  if (over && elapsed - overAt > 2.2) {
+    if (DEMO) { score = 0; lives = 3; heat = 0; jumps = 0; cashBags = 0; nearMisses = 0; hits = 0; over = false; buoys = []; police = []; ramps = []; cash = []; schedIdx = demoSchedule.length; }
+  }
+}
+
+function burst(x, y, col, n) {
+  for (let i = 0; i < n; i++) {
+    const a = rnd() * Math.PI * 2, sp = rr(120, 520);
+    particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 120, life: rr(0.4, 0.9), col });
+  }
+}
+
+// ---- drawing ----
+function drawBoat(x, y, tilt, scale, air) {
+  ctx.save();
+  ctx.translate(x, y - air * 0.55); ctx.rotate(tilt); ctx.scale(scale, scale);
+  // hull: sleek speedboat, white with neon pink stripe
+  ctx.beginPath();
+  ctx.moveTo(0, -110); ctx.lineTo(52, -30); ctx.lineTo(58, 70); ctx.lineTo(30, 108);
+  ctx.lineTo(-30, 108); ctx.lineTo(-58, 70); ctx.lineTo(-52, -30); ctx.closePath();
+  ctx.fillStyle = "#f8f9fa"; ctx.fill();
+  ctx.lineWidth = 4; ctx.strokeStyle = "rgba(0,0,0,0.4)"; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-52, -6); ctx.lineTo(52, -6); ctx.lineTo(56, 26); ctx.lineTo(-56, 26); ctx.closePath();
+  ctx.fillStyle = "#ff2e88"; ctx.fill();
+  // windshield + cockpit
+  ctx.beginPath(); ctx.moveTo(-34, -52); ctx.lineTo(34, -52); ctx.lineTo(26, -6); ctx.lineTo(-26, -6); ctx.closePath();
+  ctx.fillStyle = "#1b2a4a"; ctx.fill();
+  ctx.beginPath(); ctx.arc(0, 40, 20, 0, Math.PI * 2); ctx.fillStyle = "#ffd166"; ctx.fill();
+  // outboard motor
+  ctx.fillStyle = "#222"; ctx.fillRect(-18, 104, 36, 34);
+  ctx.fillStyle = "#ff2e88"; ctx.fillRect(-18, 104, 36, 8);
+  ctx.restore();
+  // shadow on the water while airborne
+  if (air > 0) {
+    ctx.save();
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = "#000";
+    ctx.beginPath(); ctx.ellipse(x, y + 96, 70, 18, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+}
+
+function draw() {
+  ctx.save();
+  if (shake > 0) ctx.translate(rr(-1, 1) * shake * 14, rr(-1, 1) * shake * 14);
+
+  // sunset sky gradient: deep purple -> magenta -> orange
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#2b1055"); g.addColorStop(0.30, "#7597de"); g.addColorStop(0.42, "#ff7e5f");
+  g.addColorStop(0.52, "#feb47b"); g.addColorStop(0.62, "#0e2a4a"); g.addColorStop(1, "#071a33");
+  ctx.fillStyle = g; ctx.fillRect(-30, -30, W + 60, H + 60);
+
+  // sun low on the horizon
+  const sunY = 760;
+  ctx.beginPath(); ctx.arc(W / 2, sunY, 150, 0, Math.PI * 2);
+  ctx.fillStyle = "#ffdf6b"; ctx.fill();
+  ctx.beginPath(); ctx.arc(W / 2, sunY, 118, 0, Math.PI * 2);
+  ctx.fillStyle = "#ffb347"; ctx.fill();
+  // sun stripes (synthwave slats)
+  ctx.fillStyle = "#ff7e5f";
+  for (let i = 0; i < 4; i++) ctx.fillRect(W / 2 - 160, sunY + 30 + i * 26, 320, 10 + i * 4);
+
+  // neon beach city skyline on both shores
+  for (const b of buildings) {
+    const bx = b.side < 0 ? b.x * 0.16 : W - b.x * 0.16;
+    ctx.fillStyle = "#160b29";
+    ctx.fillRect(bx - b.w / 2, b.y, b.w, b.h);
+    ctx.fillStyle = `hsla(${b.hue}, 95%, 62%, 0.9)`;
+    ctx.fillRect(bx - b.w / 2, b.y, b.w, 5);
+    ctx.fillStyle = "#ffd166";
+    for (let wy = b.y + 18; wy < b.y + b.h - 10; wy += 30)
+      for (let wx = bx - b.w / 2 + 12; wx < bx + b.w / 2 - 12; wx += 26)
+        if (((wx * 7 + wy * 13) % 5) < 2) ctx.fillRect(wx, wy, 9, 11);
+  }
+
+  // bay water: dark teal with neon reflections + moving wave lines
+  const wg = ctx.createLinearGradient(0, 780, 0, H);
+  wg.addColorStop(0, "#123a5c"); wg.addColorStop(1, "#071a33");
+  ctx.fillStyle = wg; ctx.fillRect(0, 780, W, H - 780);
+  ctx.strokeStyle = "rgba(255, 126, 95, 0.35)"; ctx.lineWidth = 3;
+  for (let i = 0; i < 9; i++) {
+    const wy = 860 + i * 120 + ((scroll * 0.6) % 120);
+    ctx.beginPath();
+    ctx.moveTo(60, wy);
+    ctx.bezierCurveTo(300, wy - 14, 700, wy + 14, 1020, wy);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = "rgba(124, 245, 232, 0.25)";
+  for (let i = 0; i < 7; i++) {
+    const wy = 920 + i * 140 + ((scroll * 0.85) % 140);
+    ctx.beginPath(); ctx.moveTo(120, wy); ctx.lineTo(960, wy); ctx.stroke();
+  }
+
+  // wake foam
+  for (const w of wake) {
+    ctx.globalAlpha = Math.max(0, w.life * 0.5);
+    ctx.fillStyle = "#bfefff";
+    ctx.beginPath(); ctx.ellipse(w.x, w.y, w.s, w.s * 0.32, 0, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // ramps: neon chevron launch pads floating on the water
+  for (const r of ramps) {
+    ctx.save();
+    ctx.translate(r.x, r.y);
+    ctx.fillStyle = r.used ? "rgba(255,159,243,0.35)" : "#ff9ff3";
+    ctx.beginPath(); ctx.moveTo(-r.w / 2, r.h / 2); ctx.lineTo(r.w / 2, r.h / 2); ctx.lineTo(r.w / 2 - 30, -r.h / 2); ctx.lineTo(-r.w / 2 + 30, -r.h / 2); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#fff"; ctx.font = "bold 34px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("RAMP", 0, 12);
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(-40, -r.h / 2 - 26); ctx.lineTo(0, -r.h / 2 - 52); ctx.lineTo(40, -r.h / 2 - 26); ctx.stroke();
+    ctx.restore();
+  }
+
+  // cash bags: green glowing money bags bobbing on the waves
+  for (const c of cash) {
+    if (c.taken) continue;
+    const cy = c.y + Math.sin(c.bob) * 8;
+    const pulse = 1 + Math.sin(c.bob * 1.4) * 0.08;
+    ctx.save(); ctx.translate(c.x, cy); ctx.scale(pulse, pulse);
+    ctx.beginPath(); ctx.arc(0, 0, c.r + 14, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(124,252,0,0.18)"; ctx.fill();
+    ctx.beginPath(); ctx.arc(0, -14, 34, 0, Math.PI * 2); ctx.fillStyle = "#2fae4e"; ctx.fill();
+    ctx.beginPath(); ctx.moveTo(-30, 6); ctx.lineTo(30, 6); ctx.lineTo(22, 44); ctx.lineTo(-22, 44); ctx.closePath();
+    ctx.fillStyle = "#37c95c"; ctx.fill();
+    ctx.fillStyle = "#fff"; ctx.font = "bold 44px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("$", 0, 38);
+    ctx.restore();
+  }
+
+  // buoys: orange-and-white striped markers
+  for (const b of buoys) {
+    ctx.save(); ctx.translate(b.x, b.y);
+    ctx.beginPath(); ctx.arc(0, 0, b.r, 0, Math.PI * 2);
+    ctx.fillStyle = "#ff7b24"; ctx.fill();
+    ctx.lineWidth = 5; ctx.strokeStyle = "#fff"; ctx.stroke();
+    ctx.beginPath(); ctx.arc(0, 0, b.r * 0.55, 0, Math.PI * 2);
+    ctx.fillStyle = "#fff"; ctx.fill();
+    ctx.fillStyle = "#ff7b24"; ctx.font = "bold 30px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("!", 0, 10);
+    ctx.restore();
+  }
+
+  // police boats: dark hulls, flashing red/blue lights, "POLICE" banner
+  for (const p of police) {
+    ctx.save(); ctx.translate(p.x, p.y);
+    ctx.beginPath();
+    ctx.moveTo(0, -p.h / 2); ctx.lineTo(p.w / 2, -30); ctx.lineTo(p.w / 2, p.h / 2 - 30);
+    ctx.lineTo(0, p.h / 2); ctx.lineTo(-p.w / 2, p.h / 2 - 30); ctx.lineTo(-p.w / 2, -30); ctx.closePath();
+    ctx.fillStyle = "#1c2733"; ctx.fill();
+    ctx.lineWidth = 4; ctx.strokeStyle = "#e8eef5"; ctx.stroke();
+    ctx.fillStyle = "#fff"; ctx.font = "bold 26px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("POLICE", 0, -p.h / 2 + 44);
+    const on = Math.sin(p.siren) > 0;
+    ctx.beginPath(); ctx.arc(-24, -p.h / 2 + 66, 12, 0, Math.PI * 2);
+    ctx.fillStyle = on ? "#ff2e4d" : "#5a1620"; ctx.fill();
+    ctx.beginPath(); ctx.arc(24, -p.h / 2 + 66, 12, 0, Math.PI * 2);
+    ctx.fillStyle = on ? "#1c3a5e" : "#2e7dff"; ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    ctx.fillRect(-p.w / 2 + 14, 10, p.w - 28, 26);
+    ctx.fillStyle = "#1c2733"; ctx.font = "bold 22px sans-serif";
+    ctx.fillText("HEAT", 0, 30);
+    ctx.restore();
+  }
+
+  // player speedboat
+  drawBoat(boat.x, boat.y, boat.tilt, 1 + boat.air * 0.0012, boat.air);
+
+  // particles
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.fillStyle = p.col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 9, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // floating texts
+  for (const f of floaters) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, f.life));
+    ctx.font = "bold 52px sans-serif"; ctx.textAlign = "center";
+    ctx.lineWidth = 8; ctx.strokeStyle = "rgba(0,0,0,0.55)";
+    ctx.strokeText(f.txt, f.x, f.y);
+    ctx.fillStyle = f.col; ctx.fillText(f.txt, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+
+  // HUD
+  ctx.fillStyle = "rgba(10,10,30,0.55)";
+  ctx.beginPath(); ctx.roundRect(36, 36, 560, 116, 24); ctx.fill();
+  ctx.beginPath(); ctx.roundRect(W - 396, 36, 360, 116, 24); ctx.fill();
+  ctx.fillStyle = "#fff"; ctx.font = "bold 58px sans-serif"; ctx.textAlign = "left";
+  ctx.fillText("SCORE " + score, 64, 112);
+  ctx.textAlign = "right";
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = i < lives ? "#ff4d6d" : "rgba(255,255,255,0.25)";
+    const hx = W - 330 + i * 92, hy = 92;
+    ctx.beginPath();
+    ctx.moveTo(hx, hy + 26);
+    ctx.bezierCurveTo(hx - 34, hy - 6, hx - 52, hy + 18, hx, hy + 52);
+    ctx.bezierCurveTo(hx + 52, hy + 18, hx + 34, hy - 6, hx, hy + 26);
+    ctx.fill();
+  }
+  // HEAT bar under the hearts
+  ctx.fillStyle = "rgba(10,10,30,0.55)";
+  ctx.beginPath(); ctx.roundRect(W - 396, 168, 360, 44, 20); ctx.fill();
+  ctx.fillStyle = heat > 60 ? "#ff2e4d" : "#ff9f1c";
+  const hw = Math.max(0, Math.min(1, heat / 100)) * 344;
+  if (hw > 0) { ctx.beginPath(); ctx.roundRect(W - 388, 176, hw, 28, 12); ctx.fill(); }
+  ctx.fillStyle = "#fff"; ctx.font = "bold 26px sans-serif"; ctx.textAlign = "center";
+  ctx.fillText("HEAT " + Math.round(heat) + "%", W - 216, 200);
+  ctx.fillStyle = "rgba(255,255,255,0.9)"; ctx.font = "bold 32px sans-serif";
+  ctx.fillText("NEON BAY GETAWAY", W / 2 - 70, 196);
+  ctx.fillStyle = "rgba(255,255,255,0.75)"; ctx.font = "28px sans-serif";
+  ctx.fillText(DEMO ? "autoplay demo — arrow keys to steer" : "ARROW KEYS TO STEER  •  JUMP RAMPS  •  GRAB CASH  •  DODGE POLICE", W / 2, H - 60);
+
+  if (over) {
+    ctx.fillStyle = "rgba(10,10,30,0.6)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#ff2e4d"; ctx.font = "bold 120px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("BUSTED!", W / 2, H / 2 - 40);
+    ctx.fillStyle = "#fff"; ctx.font = "bold 56px sans-serif";
+    ctx.fillText("SCORE " + score, W / 2, H / 2 + 60);
+    ctx.font = "36px sans-serif"; ctx.fillStyle = "#ffe66d";
+    ctx.fillText(DEMO ? "restarting..." : "press R to race again", W / 2, H / 2 + 140);
+  }
+
+  // cash flash
+  if (flash > 0) {
+    ctx.fillStyle = `rgba(124,252,0,${flash * 0.18})`;
+    ctx.fillRect(-30, -30, W + 60, H + 60);
+  }
+  ctx.restore();
+}
+
+addEventListener("keydown", (e) => {
+  if ((e.key === "r" || e.key === "R") && over && !DEMO) {
+    score = 0; lives = 3; heat = 0; over = false;
+    buoys = []; police = []; ramps = []; cash = [];
+  }
+});
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  const sdt = dt / SLOW; // game-time step
+  if (!over) update(sdt);
+  else { elapsed += sdt; if (elapsed - overAt > 2.2 && DEMO) { score = 0; lives = 3; heat = 0; jumps = 0; cashBags = 0; nearMisses = 0; hits = 0; over = false; buoys = []; police = []; ramps = []; cash = []; schedIdx = demoSchedule.length; } }
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
